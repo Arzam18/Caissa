@@ -1,5 +1,6 @@
 .DELETE_ON_ERROR:
 .DEFAULT_GOAL := ob
+.PHONY: neon dotprod
 
 EXE                = caissa
 VERSION            := $(strip $(file < ../version.txt))
@@ -25,7 +26,7 @@ else
 endif
 
 WFLAGS = -Wall -Wno-unused-function -Wno-switch -Wno-attributes -Wno-missing-field-initializers -Wno-multichar
-FLAGS = $(WFLAGS) -g1 -flto -flto-partition=one -std=c++20 -O3 -fno-rtti -fno-exceptions -fomit-frame-pointer -fno-math-errno -fno-trapping-math -fno-stack-protector
+FLAGS = $(WFLAGS) -g1 -flto -std=c++20 -O3 -fno-rtti -fno-exceptions -fomit-frame-pointer -fno-math-errno -fno-trapping-math -fno-stack-protector
 LIBS =
 
 ifeq ($(EXT), .exe)
@@ -41,7 +42,16 @@ ifeq ($(NUMA),1)
 	LIBS += -lnuma
 endif
 
-ifneq ($(findstring g++, $(CC)),)
+# Check Clang first: Android NDK compiler names end in clang++, which also
+# contains the substring g++. Keep GCC-only options away from NDK Clang.
+COMPILER_BASENAME := $(notdir $(firstword $(CC)))
+ifneq ($(findstring clang++,$(COMPILER_BASENAME)),)
+	PGO_MERGE    = llvm-profdata merge -output=caissa.profdata *.profraw
+	PGO_GENERATE = -fprofile-instr-generate
+	PGO_USE      = -fprofile-instr-use=caissa.profdata
+else ifneq ($(findstring g++,$(COMPILER_BASENAME)),)
+	# GCC-only LTO partitioning and loop optimizations.
+	FLAGS += -flto-partition=one
 	# no loop peeling (and no tracer with a profile): the code they duplicate slows the build down
 	FLAGS += -fno-peel-loops
 	# without a profile, the blocks GCC guesses as cold (and moves to a separate section) still run often
@@ -53,10 +63,6 @@ ifneq ($(findstring g++, $(CC)),)
 	# the profile run is single-threaded, so plain counter increments (not the atomic ones -pthread implies) are exact
 	PGO_GENERATE = -fprofile-generate=$(PGO_DIR) -fprofile-update=single -flto=auto -flto-partition=balanced
 	PGO_USE      = -fprofile-use=$(PGO_DIR) -fno-tracer -freorder-blocks-and-partition
-else ifneq ($(findstring clang++, $(CC)),)
-	PGO_MERGE    = llvm-profdata merge -output=caissa.profdata *.profraw
-	PGO_GENERATE = -fprofile-instr-generate
-	PGO_USE      = -fprofile-instr-use=caissa.profdata
 endif
 
 # set by the pgo targets for their two sub-builds
@@ -100,6 +106,7 @@ BMI2FLAGS     = $(AVX2FLAGS) -DUSE_BMI2
 AVX512FLAGS   = $(BMI2FLAGS) -mavx512f -mavx512bw -mavx512dq -DUSE_AVX512
 AVX512ICLFLAGS = $(AVX512FLAGS) -DUSE_VNNI -DUSE_VBMI2
 NEONFLAGS     = $(COMMONFLAGS) -DUSE_ARM_NEON
+DOTPRODFLAGS  = $(NEONFLAGS)
 
 # Native build: ask the compiler which ISA extensions -march=native enables on this host,
 # so the feature defines match the CPU instead of being pinned to a fixed baseline.
@@ -182,8 +189,15 @@ avx512icl: $(EVALFILE)
 	$(CC) $(SRC) -march=icelake-client $(AVX512ICLFLAGS) -o $(EXE_NAME)-x64-avx512icl$(EXT)
 legacy: $(EVALFILE)
 	$(CC) $(SRC) -march=core2 $(SSE2FLAGS) -o $(EXE_NAME)-x64-legacy$(EXT)
+
+# ARMv8-A baseline. This is the portable ARM64 build and must not contain SDOT.
 neon: $(EVALFILE)
 	$(CC) $(SRC) -march=armv8-a+simd $(NEONFLAGS) -o $(EXE_NAME)-aarch64-neon$(EXT)
+
+# Requires ARMv8.2-A Dot Product support (SDOT). Keep this separate from the
+# baseline so the NEON build remains compatible with ARMv8-A devices.
+dotprod: $(EVALFILE)
+	$(CC) $(SRC) -march=armv8.2-a+dotprod $(DOTPRODFLAGS) -o $(EXE_NAME)-aarch64-dotprod$(EXT)
 
 # Profile-guided optimization builds
 # native build like ob; phony because the profile directory has the same name
