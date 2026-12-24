@@ -99,7 +99,7 @@ Caissa consistently ranks among the top chess engines on major rating lists:
 - **Pairwise Activation**: the two halves of each accumulator are clipped and multiplied together, giving 384 values per perspective
 - **Output Network**: `768 → 16 → 32 → 1`, int8 weights and clipped ReLU in the hidden layers; 16 variants of the whole output network, selected by piece count and queen presence
 - **Sparse Inference** — the first hidden layer skips all-zero input groups; accumulator neurons are reordered (`utils permuteNet`) so that more groups are zero
-- **Vectorized Code** — hand-written SIMD for AVX-512 (with optional VNNI and VBMI2), AVX2 (with optional VNNI), SSE4 and ARM NEON, plus a scalar fallback
+- **Vectorized Code** — hand-written SIMD for AVX-512 (with optional VNNI and VBMI2), AVX2 (with optional VNNI), SSE4 and ARM NEON (with optional DotProd/SDOT), plus a scalar fallback
 
 ### Training
 
@@ -126,7 +126,7 @@ To build instead, see [Compilation](#compilation).
 
 ## Architecture Variants
 
-The same variant names are used for the release binaries and for the CMake `TARGET_ARCH` option.
+Architecture variants map to CMake `TARGET_ARCH` settings or explicit Makefile targets as shown below.
 
 | Variant | `TARGET_ARCH` | CPU Requirements | Recommended For |
 |---------|---------------|------------------|-----------------|
@@ -136,10 +136,11 @@ The same variant names are used for the release binaries and for the CMake `TARG
 | **AVX2** | `x64-avx2` | AVX2 | Intel Haswell, early AMD Ryzen |
 | **POPCNT** | `x64-sse4-popcnt` | SSE4.2 + POPCNT | Older CPUs (2008–2014) |
 | **Legacy** | `x64-legacy` | x64 + SSE2 only | Very old x64 CPUs |
-| **NEON** | `aarch64-neon` | ARMv8-A + NEON | Modern ARM hardware |
+| **ARM NEON DotProd** | — (Makefile `dotprod` only) | ARMv8.2-A + Dot Product (SDOT) | CPUs with the DotProd feature |
+| **NEON** | `aarch64-neon` | ARMv8-A + NEON | ARM64 devices; portable baseline |
 | **AArch64** | `aarch64` | ARMv8-A | ARM without NEON intrinsics |
 
-> **Note**: The Makefile additionally provides a `-march=native` default build, which is tuned for the host CPU.
+> **Note**: The Makefile additionally provides a `-march=native` default build, which is tuned for the host CPU. The `dotprod` target is separate from `neon`; only run its binary on a CPU that advertises ARM Dot Product (SDOT) support.
 
 ## Compilation
 
@@ -163,7 +164,7 @@ cd src
 make -j$(nproc)
 ```
 
-> **Note**: The default goal (`ob`, used by OpenBench) builds with `-march=native`, tuned for the host CPU. For a portable binary pick an explicit target: `bmi2`, `avx512`, `avx2`, `avx2-vnni`, `sse4`, `sse2`, `legacy`, `release` (builds all of them), or the PGO variants `bmi2_pgo`, `avx2_pgo`, `avx512_pgo`.
+> **Note**: The default goal (`ob`, used by OpenBench) builds with `-march=native`, tuned for the host CPU. For a portable binary pick an explicit target: `bmi2`, `avx512`, `avx2`, `avx2-vnni`, `sse4`, `sse2`, `legacy`, `neon`, `dotprod`, `release` (x86 targets), or the PGO variants `bmi2_pgo`, `avx2_pgo`, `avx512_pgo`.
 > Pass `EVALFILE=<path>` to build against a local network file instead of downloading one.
 
 #### Using CMake
@@ -207,7 +208,7 @@ cmake -DTARGET_ARCH=aarch64-neon -DCMAKE_BUILD_TYPE=Final ..
 make -j$(nproc)
 ```
 
-Use `-DTARGET_ARCH=aarch64` for a build without NEON intrinsics.
+Use `-DTARGET_ARCH=aarch64` for a build without NEON intrinsics. The Makefile's `dotprod` target builds a separate ARMv8.2-A SDOT variant; it is intentionally not the portable baseline and requires a matching cross-compiler/CPU.
 
 ---
 
