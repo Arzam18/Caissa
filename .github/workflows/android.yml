@@ -1,0 +1,229 @@
+name: Caissa Android ARM64 (NEON + DotProd)
+
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - '.github/workflows/android.yml'
+      - 'src/**'
+      - 'version.txt'
+      - 'data/neuralNets/**'
+
+permissions:
+  contents: read
+
+jobs:
+  build-android-arm64:
+    name: Build Android ARM64 NEON and DotProd
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+
+    env:
+      ANDROID_NDK_VERSION: 27.2.12479018
+      NETWORK_PATH: data/neuralNets/eval-ti-3-100B-permuted.pnn
+      NETWORK_SIZE: 84150848
+
+    steps:
+      - name: Checkout source
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+
+      - name: Set up Android SDK
+        uses: android-actions/setup-android@v4
+
+      - name: Install Android NDK r27c
+        shell: bash
+        run: |
+          set -euo pipefail
+          yes | sdkmanager --licenses >/dev/null || true
+          sdkmanager --install "ndk;${ANDROID_NDK_VERSION}"
+
+          SDK_ROOT="${ANDROID_SDK_ROOT:-${ANDROID_HOME:-}}"
+          if [[ -z "$SDK_ROOT" ]]; then
+            echo "::error::Android SDK root was not configured."
+            exit 1
+          fi
+
+          NDK="$SDK_ROOT/ndk/$ANDROID_NDK_VERSION"
+          NDK_CXX="$NDK/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android24-clang++"
+          test -x "$NDK_CXX"
+          echo "ANDROID_NDK_PATH=$NDK" >> "$GITHUB_ENV"
+          echo "ANDROID_NDK_CXX=$NDK_CXX" >> "$GITHUB_ENV"
+          "$NDK_CXX" --version | head -n 2
+
+      - name: Read engine version
+        shell: bash
+        run: |
+          set -euo pipefail
+          VERSION="$(tr -d '\r\n' < version.txt)"
+          if [[ -z "$VERSION" ]]; then
+            echo "::error::version.txt is empty."
+            exit 1
+          fi
+          echo "VERSION=$VERSION" >> "$GITHUB_ENV"
+          echo "Building Caissa $VERSION"
+
+      - name: Build ARM64 NEON baseline
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          # Confirm the Makefile selects the Clang branch and does not pass GCC-only flags.
+          DRY_RUN="$(make -C src -n neon CC="$ANDROID_NDK_CXX" LIBS='-static-libstdc++ -pthread' 2>&1)"
+          if grep -Eq -- '-flto-partition=one|-fno-peel-loops|-fno-reorder-blocks-and-partition|-fno-tree-loop-distribute-patterns' <<< "$DRY_RUN"; then
+            echo "::error::GCC-only flags reached the Android Clang build."
+            exit 1
+          fi
+
+          make -C src neon \
+            CC="$ANDROID_NDK_CXX" \
+            LIBS='-static-libstdc++ -pthread'
+
+          cp "src/caissa-${VERSION}-aarch64-neon" \
+             "caissa-${VERSION}-android-arm64-neon"
+
+      - name: Verify the embedded official NNUE
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import hashlib
+          import os
+          import struct
+          from pathlib import Path
+
+          path = Path(os.environ["NETWORK_PATH"])
+          expected_size = int(os.environ["NETWORK_SIZE"])
+          if not path.is_file():
+              raise SystemExit(f"Missing official network: {path}")
+          actual_size = path.stat().st_size
+          if actual_size != expected_size:
+              raise SystemExit(f"Network size mismatch: {actual_size} != {expected_size}")
+          with path.open("rb") as f:
+              header = f.read(64)
+          magic, version = struct.unpack("<II", header[:8])
+          if magic != 0x43534E4E:
+              raise SystemExit(f"Network magic mismatch: 0x{magic:08x}")
+          if version != 18:
+              raise SystemExit(f"Network version mismatch: {version} != 18")
+          digest = hashlib.sha256(path.read_bytes()).hexdigest()
+          print(f"Verified {path}: {actual_size} bytes, format v{version}")
+          print(f"SHA-256: {digest}")
+          Path("caissa-network.sha256").write_text(f"{digest}  {path.name}\n")
+          PY
+
+      - name: Build ARM64 DotProd (SDOT)
+        shell: bash
+        run: |
+          set -euo pipefail
+          make -C src dotprod \
+            CC="$ANDROID_NDK_CXX" \
+            LIBS='-static-libstdc++ -pthread'
+
+          cp "src/caissa-${VERSION}-aarch64-dotprod" \
+             "caissa-${VERSION}-android-arm64-dotprod"
+
+      - name: Verify Android binaries and ISA separation
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          NDK_BIN="$ANDROID_NDK_PATH/toolchains/llvm/prebuilt/linux-x86_64/bin"
+          READELF="$NDK_BIN/llvm-readelf"
+          OBJDUMP="$NDK_BIN/llvm-objdump"
+
+          for binary in \
+            "caissa-${VERSION}-android-arm64-neon" \
+            "caissa-${VERSION}-android-arm64-dotprod"; do
+            test -s "$binary"
+            file "$binary"
+
+            # The full 84,150,848-byte network must be embedded in each executable.
+            size="$(stat -c '%s' "$binary")"
+            if (( size <= NETWORK_SIZE )); then
+              echo "::error::$binary is too small to contain the complete embedded NNUE ($size bytes)."
+              exit 1
+            fi
+
+            "$READELF" -h "$binary" | grep -q 'AArch64'
+            "$READELF" -l "$binary" | grep -Fq '/system/bin/linker64'
+            if "$READELF" -d "$binary" | grep -Eq 'libc\+\+_shared\.so|libstdc\+\+\.so'; then
+              echo "::error::$binary depends on a shared C++ runtime."
+              exit 1
+            fi
+          done
+
+          NEON_BIN="caissa-${VERSION}-android-arm64-neon"
+          DOTPROD_BIN="caissa-${VERSION}-android-arm64-dotprod"
+
+          "$OBJDUMP" -d "$NEON_BIN" > neon.disasm
+          "$OBJDUMP" -d "$DOTPROD_BIN" > dotprod.disasm
+
+          if ! grep -Eq '\b(add|sub|mul|smax|smin|shl|ushr|sqxtn|saddlp|smlal|smull|eor|and|orr)[[:space:]]+v[0-9]+' neon.disasm; then
+            echo "::error::NEON baseline has no expected Advanced SIMD instructions."
+            exit 1
+          fi
+          if grep -Eq '\bsdot[[:space:]]+v[0-9]+' neon.disasm; then
+            echo "::error::Baseline NEON binary unexpectedly contains SDOT."
+            exit 1
+          fi
+          if ! grep -Eq '\bsdot[[:space:]]+v[0-9]+' dotprod.disasm; then
+            echo "::error::DotProd binary contains no SDOT instruction."
+            exit 1
+          fi
+
+          strings "$NEON_BIN" | grep -Fq 'ARM NEON'
+          strings "$DOTPROD_BIN" | grep -Fq 'ARM NEON DotProd'
+
+          rm -f neon.disasm dotprod.disasm
+          echo "Verified Android AArch64, embedded NNUE, baseline NEON, and separate SDOT build."
+
+      - name: Create checksums and compatibility note
+        shell: bash
+        run: |
+          set -euo pipefail
+          cat > ANDROID-ARM64-README.txt <<EOF
+          Caissa ${VERSION} Android ARM64 builds
+
+          NEON binary:
+            caissa-${VERSION}-android-arm64-neon
+            Android ARM64 / API 24+, ARMv8-A with NEON (Advanced SIMD).
+            Use this as the compatible baseline build.
+
+          DotProd binary:
+            caissa-${VERSION}-android-arm64-dotprod
+            Android ARM64 / API 24+, ARMv8.2-A with the Dot Product extension (SDOT).
+            Use only on a CPU that reports ARM DotProd support. Do not use on older ARMv8-A-only devices.
+
+          Both binaries embed the official Caissa eval-ti-3-100B-permuted network.
+          The C++ runtime is linked statically; Android Bionic remains the system runtime.
+          EOF
+          sha256sum "caissa-${VERSION}-android-arm64-neon" \
+            > "caissa-${VERSION}-android-arm64-neon.sha256"
+          sha256sum "caissa-${VERSION}-android-arm64-dotprod" \
+            > "caissa-${VERSION}-android-arm64-dotprod.sha256"
+
+      - name: Upload Android ARM64 NEON artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: caissa-${{ env.VERSION }}-android-arm64-neon
+          path: |
+            caissa-${{ env.VERSION }}-android-arm64-neon
+            caissa-${{ env.VERSION }}-android-arm64-neon.sha256
+            caissa-network.sha256
+            ANDROID-ARM64-README.txt
+          if-no-files-found: error
+          compression-level: 0
+
+      - name: Upload Android ARM64 DotProd artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: caissa-${{ env.VERSION }}-android-arm64-dotprod
+          path: |
+            caissa-${{ env.VERSION }}-android-arm64-dotprod
+            caissa-${{ env.VERSION }}-android-arm64-dotprod.sha256
+            caissa-network.sha256
+            ANDROID-ARM64-README.txt
+          if-no-files-found: error
+          compression-level: 0
