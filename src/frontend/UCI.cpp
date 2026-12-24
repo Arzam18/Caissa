@@ -29,6 +29,8 @@
 #define ArchitectureStr "AVX2"
 #elif defined(USE_POPCNT) &&  defined(USE_SSE4) 
 #define ArchitectureStr "POPCNT"
+#elif defined(USE_ARM_NEON) && defined(__ARM_FEATURE_DOTPROD)
+#define ArchitectureStr "ARM NEON DotProd"
 #elif defined(USE_ARM_NEON) 
 #define ArchitectureStr "ARM NEON"
 #else
